@@ -5,11 +5,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"net"
 	"strconv"
 	"strings"
-
-	"github.com/awasilyev/cloud-memstore-proxy/pkg/logger"
 )
 
 // RESPType represents the type of RESP response
@@ -267,88 +264,10 @@ func (v *RESPValue) RewriteClusterSlots(nodeMap map[string]string) bool {
 	if v.Type != Array || v.Null {
 		return false
 	}
-
-	logger.Debug(fmt.Sprintf("RewriteClusterSlots: processing array with %d elements", len(v.Array)))
-	return rewriteClusterSlotsArray(&v.Array, nodeMap)
-}
-
-// rewriteClusterSlotsArray recursively processes arrays looking for node information patterns
-func rewriteClusterSlotsArray(arr *[]RESPValue, nodeMap map[string]string) bool {
-	changed := false
-
-	for i := 0; i < len(*arr); i++ {
-		elem := &(*arr)[i]
-
-		// Check if this element is a node info array: [ip, port, node_id]
-		// Node info arrays have at least 3 elements and start with IP (bulk string) followed by port (integer)
-		if elem.Type == Array && len(elem.Array) >= 3 {
-			nodeArr := elem.Array
-			if nodeArr[0].Type == BulkString && nodeArr[1].Type == Integer {
-				// This looks like node info: [IP_bulk_string, port_integer, ...]
-				ip := nodeArr[0].Str
-				port := int(nodeArr[1].Int)
-
-				// Validate IP format
-				if ip != "" && port > 0 && port < 65536 {
-					remoteAddr := net.JoinHostPort(ip, strconv.Itoa(port))
-
-					logger.Debug(fmt.Sprintf("Looking up CLUSTER SLOTS address: %s", remoteAddr))
-
-					// Look up local address
-					if localAddr, found := nodeMap[remoteAddr]; found {
-						// Parse local address
-						localIP, localPortStr, err := net.SplitHostPort(localAddr)
-						if err == nil {
-							localPort, err := strconv.ParseInt(localPortStr, 10, 64)
-							if err == nil && localPort > 0 && localPort < 65536 {
-								// Replace IP and port
-								elem.Array[0].Str = localIP
-								elem.Array[1].Int = localPort
-								changed = true
-								logger.Debug(fmt.Sprintf("✓ Rewrote CLUSTER SLOTS node address: %s -> %s", remoteAddr, localAddr))
-							} else {
-								logger.Debug(fmt.Sprintf("✗ Failed to parse local port from %s: %v", localAddr, err))
-							}
-						} else {
-							logger.Debug(fmt.Sprintf("✗ Failed to split local address %s: %v", localAddr, err))
-						}
-					} else {
-						// Debug: log when address not found - show what keys exist
-						logger.Debug(fmt.Sprintf("✗ CLUSTER SLOTS address not in nodeMap: %s (map has %d entries)", remoteAddr, len(nodeMap)))
-						if len(nodeMap) > 0 {
-							logger.Debug(fmt.Sprintf("  Available keys: %v", getKeys(nodeMap)))
-						}
-					}
-				}
-
-				// Recursively process remaining elements in case there are nested arrays
-				if len(nodeArr) > 2 && nodeArr[2].Type == Array {
-					if rewriteClusterSlotsArray(&elem.Array[2].Array, nodeMap) {
-						changed = true
-					}
-				}
-			} else {
-				// Recursively process arrays that don't match node info pattern
-				if rewriteClusterSlotsArray(&elem.Array, nodeMap) {
-					changed = true
-				}
-			}
-		} else if elem.Type == Array {
-			// Recursively process nested arrays
-			if rewriteClusterSlotsArray(&elem.Array, nodeMap) {
-				changed = true
-			}
-		}
+	before := v.Serialize()
+	if err := rewriteTopology(v, nodeMap); err != nil {
+		*v = RESPValue{Type: Error, Str: "TRYAGAIN proxy topology is refreshing"}
+		return false
 	}
-
-	return changed
-}
-
-// getKeys returns a slice of all keys from a map (for debugging)
-func getKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	return keys
+	return !bytes.Equal(before, v.Serialize())
 }

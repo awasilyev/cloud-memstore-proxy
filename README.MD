@@ -57,6 +57,45 @@ docker run -d -p 6379:6379 \
 - Configures TLS if enabled
 - Discovers all endpoints
 
+### Backend restarts and topology changes
+
+Discovery is error-driven: there is no periodic API polling while healthy. Backend
+dial/authentication/disconnection failures, `NOAUTH`/`WRONGPASS`, `READONLY`,
+`MASTERDOWN`/`CLUSTERDOWN`, and unknown topology addresses request rediscovery of
+Memorystore API endpoints and IAM-enabled cluster topology. One refresh runs at a
+time; concurrent requests join the same recovery cycle. Failed discovery retries
+without further application traffic, with exponential backoff and jitter (1-second
+base, 30-second cap; jitter selects 50–100% of each delay). Attempts start at least
+one second apart. Successful discovery stops retries until another error. This
+requires discovery API permissions throughout the proxy's lifetime. Idle/unused
+nodes may remain stale until accessed, and the first request after a change can fail.
+
+Each cluster node has its own local listener, keyed by node ID—even when multiple
+nodes share one PSC IP. Changes to a node's IP or advertised client port update the
+target for new connections without moving its local listener. Existing connections
+are not replayed; applications must reconnect/retry after backend disconnections.
+Removed nodes' listeners stay reserved but no longer connect to the removed target.
+
+`CLUSTER SLOTS`, `CLUSTER NODES`, `CLUSTER SHARDS`, and `MOVED`/`ASK` responses are
+rewritten to local addresses. Unknown endpoints request rediscovery; the response
+waits up to `-refresh-wait` (`REFRESH_WAIT`, default `1s`) for recovery and is then
+rewritten against the new map. If it still cannot be safely rewritten, the proxy
+returns `TRYAGAIN` instead of exposing an unauthenticated direct route. Set the wait
+below the application's command timeout; `0` disables waiting, not background
+recovery. Rewriting is atomic, so partially rewritten responses never escape.
+
+Optional remote SLOTS hostname metadata is removed. SHARDS preserves slot ranges,
+node IDs, roles and health, but rewrites endpoint/IP/hostname and advertises local
+plaintext ports (upstream TLS ports are not exposed). Unmapped offline SHARDS nodes
+retain their metadata with empty addresses and zero ports. Clients must use RESP2;
+RESP3 protocol negotiation/parsing is not supported. The proxy never replays
+application commands or writes during recovery.
+
+Readiness becomes false after a discovery/refresh failure and recovers after a
+successful refresh. Liveness remains independent. Readiness is not a continuous
+backend PING check. Local node ports are not fixed primary/replica ports; clients
+should discover them through the proxy rather than assume a replica port.
+
 ## Configuration
 
 ### Command-Line Flags
@@ -67,6 +106,7 @@ docker run -d -p 6379:6379 \
 | `-instance` | Instance name - short (`my-instance`) or full (`projects/.../instances/...`) format (required) | - |
 | `-local-addr` | Local address to bind to | `127.0.0.1` |
 | `-start-port` | Starting port for first endpoint | `6379` |
+| `-refresh-wait` | Maximum topology recovery wait before `TRYAGAIN`; `0` disables waiting | `1s` |
 | `-enable-iam-auth` | Enable IAM authentication (Valkey only) | `true` |
 | `-tls-skip-verify` | Skip TLS certificate verification (insecure) | `false` |
 | `-verbose` | Enable verbose logging | `false` |
@@ -78,6 +118,7 @@ docker run -d -p 6379:6379 \
 | `INSTANCE_NAME` | Instance name (short or full format) | `-instance` |
 | `INSTANCE_TYPE` | Instance type (`valkey` or `redis`) | `-type` |
 | `LOCAL_ADDR` | Local address to bind to | `-local-addr` |
+| `REFRESH_WAIT` | Maximum topology recovery wait (Go duration, e.g. `500ms`) | `-refresh-wait` |
 | `ENABLE_IAM_AUTH` | Enable IAM authentication (Valkey only) | `-enable-iam-auth` |
 | `TLS_SKIP_VERIFY` | Skip TLS certificate verification | `-tls-skip-verify` |
 | `VERBOSE` | Enable verbose logging | `-verbose` |
@@ -410,4 +451,3 @@ MIT License
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
-

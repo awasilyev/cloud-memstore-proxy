@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestNewConfig(t *testing.T) {
 	cfg := NewConfig()
@@ -20,6 +23,9 @@ func TestNewConfig(t *testing.T) {
 
 	if cfg.Verbose != false {
 		t.Error("Expected Verbose to be false")
+	}
+	if cfg.RefreshWait != time.Second {
+		t.Errorf("Expected default refresh wait to be 1s, got %s", cfg.RefreshWait)
 	}
 }
 

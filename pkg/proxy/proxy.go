@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -51,6 +52,9 @@ type Manager struct {
 	nodeMap           map[string]string // Maps remote "ip:port" -> local "ip:port" for cluster redirects
 	isClusterMode     bool              // True if cluster mode is detected
 	mu                sync.Mutex
+	refresh           *refreshCoordinator
+	nodeProxies       map[string]*Proxy // Stable local listeners keyed by cluster node ID.
+	nextNodePort      int
 }
 
 // Proxy represents a single proxy instance
@@ -69,14 +73,17 @@ type Proxy struct {
 	connections   sync.WaitGroup
 	shutdown      chan struct{}
 	shutdownOnce  sync.Once
+	manager       *Manager
 }
 
 // NewManager creates a new proxy manager
 func NewManager(cfg *config.Config) *Manager {
 	return &Manager{
-		config:  cfg,
-		proxies: make([]*Proxy, 0),
-		nodeMap: make(map[string]string),
+		config:      cfg,
+		proxies:     make([]*Proxy, 0),
+		nodeMap:     make(map[string]string),
+		refresh:     newRefreshCoordinator(),
+		nodeProxies: make(map[string]*Proxy),
 	}
 }
 
@@ -86,6 +93,8 @@ func NewManager(cfg *config.Config) *Manager {
 // roots) and the server certificate chain must verify against them. With a per-instance CA the chain
 // identifies the instance; otherwise the endpoint IP must also be in the server certificate's SANs.
 func (m *Manager) SetTLSConfig(caCert string, perInstanceCA, skipVerify bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if skipVerify {
 		m.tlsConfig = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
@@ -158,6 +167,8 @@ func verifyConnection(roots *x509.CertPool, host string) func(tls.ConnectionStat
 
 // SetAuthPassword sets the password for Redis authentication
 func (m *Manager) SetAuthPassword(password string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.authPassword = password
 	if password != "" {
 		logger.Info("Password authentication configured")
@@ -166,25 +177,22 @@ func (m *Manager) SetAuthPassword(password string) {
 
 // SetAuthorizationMode sets the authorization mode from discovery
 func (m *Manager) SetAuthorizationMode(mode string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.authorizationMode = mode
+	// Inspect responses even if the first topology discovery fails during a restart.
+	m.isClusterMode = mode == "IAM_AUTH"
 	logger.Info(fmt.Sprintf("Authorization mode: %s", mode))
-}
-
-// isPortInUse checks if a port is already in use
-func (m *Manager) isPortInUse(port int) bool {
-	addr := net.JoinHostPort(m.config.LocalAddr, fmt.Sprintf("%d", port))
-	conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-	if err != nil {
-		return false // Port is not in use
-	}
-	conn.Close()
-	return true // Port is in use
 }
 
 // AddProxy adds and starts a new proxy
 func (m *Manager) AddProxy(ctx context.Context, endpoint discovery.Endpoint, localPort int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.addProxyLocked(ctx, endpoint, localPort)
+}
+
+func (m *Manager) addProxyLocked(ctx context.Context, endpoint discovery.Endpoint, localPort int) error {
 
 	// Initialize token source if IAM auth is discovered AND no password is set (shared across all proxies)
 	// Password auth takes precedence over IAM auth
@@ -197,8 +205,8 @@ func (m *Manager) AddProxy(ctx context.Context, endpoint discovery.Endpoint, loc
 		logger.Info("IAM authentication initialized")
 	}
 
-	localAddr := fmt.Sprintf("%s:%d", m.config.LocalAddr, localPort)
-	remoteAddr := fmt.Sprintf("%s:%d", endpoint.Host, endpoint.Port)
+	localAddr := net.JoinHostPort(m.config.LocalAddr, fmt.Sprint(localPort))
+	remoteAddr := net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))
 
 	proxy := &Proxy{
 		localAddr:     localAddr,
@@ -212,14 +220,20 @@ func (m *Manager) AddProxy(ctx context.Context, endpoint discovery.Endpoint, loc
 		nodeMap:       m.nodeMap,
 		tracing:       m.config.Tracing,
 		shutdown:      make(chan struct{}),
+		manager:       m,
 	}
 
 	if err := proxy.Start(); err != nil {
 		return err
 	}
+	localAddr = proxy.listener.Addr().String()
+	proxy.localAddr = localAddr
 
 	// Track this node in the map for cluster redirect rewriting
-	m.nodeMap[remoteAddr] = localAddr
+	nextMap := cloneNodeMap(m.nodeMap)
+	nextMap[remoteAddr] = localAddr
+	m.nodeMap = nextMap
+	proxy.nodeMap = nextMap
 
 	m.proxies = append(m.proxies, proxy)
 	return nil
@@ -228,9 +242,10 @@ func (m *Manager) AddProxy(ctx context.Context, endpoint discovery.Endpoint, loc
 // Shutdown shuts down all proxies
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	proxies := append([]*Proxy(nil), m.proxies...)
+	m.mu.Unlock()
 
-	for _, proxy := range m.proxies {
+	for _, proxy := range proxies {
 		proxy.Shutdown()
 	}
 }
@@ -238,6 +253,10 @@ func (m *Manager) Shutdown() {
 // DiscoverAndAddClusterNodes discovers all nodes in a cluster and creates proxies for them
 // Returns the number of additional nodes added (excluding the primary endpoint)
 func (m *Manager) DiscoverAndAddClusterNodes(ctx context.Context, primaryEndpoint discovery.Endpoint, startPort int) (int, error) {
+	m.mu.Lock()
+	tlsConfig := m.tlsConfigFor(primaryEndpoint.Host)
+	password, tokenSource := m.authPassword, m.tokenSource
+	m.mu.Unlock()
 
 	// Connect to the primary endpoint to discover cluster topology
 	remoteAddr := net.JoinHostPort(primaryEndpoint.Host, fmt.Sprintf("%d", primaryEndpoint.Port))
@@ -245,25 +264,32 @@ func (m *Manager) DiscoverAndAddClusterNodes(ctx context.Context, primaryEndpoin
 	var conn net.Conn
 	var err error
 
-	if m.tlsConfig != nil {
-		dialer := &net.Dialer{Timeout: 5 * time.Second}
-		conn, err = tls.DialWithDialer(dialer, "tcp", remoteAddr, m.tlsConfigFor(primaryEndpoint.Host))
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	if tlsConfig != nil {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", remoteAddr)
 	} else {
-		conn, err = net.DialTimeout("tcp", remoteAddr, 5*time.Second)
+		conn, err = dialer.DialContext(ctx, "tcp", remoteAddr)
 	}
 
 	if err != nil {
 		return 0, fmt.Errorf("failed to connect to primary endpoint: %w", err)
 	}
 	defer conn.Close()
+	stopCancellation := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopCancellation()
 
 	// Authenticate before running CLUSTER NODES
-	if m.authPassword != "" {
-		if err := m.authenticatePasswordOnConn(conn, m.authPassword); err != nil {
+	if password != "" {
+		if err := m.authenticatePasswordOnConn(conn, password); err != nil {
 			return 0, fmt.Errorf("authentication failed: %w", err)
 		}
-	} else if m.tokenSource != nil {
-		if err := m.authenticateIAMOnConn(ctx, conn); err != nil {
+	} else if tokenSource != nil {
+		token, err := tokenSource.GetToken(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("failed to get IAM token: %w", err)
+		}
+		if err := sendAuthCommand(conn, buildAuthCommand(token)); err != nil {
 			return 0, fmt.Errorf("IAM authentication failed: %w", err)
 		}
 	}
@@ -280,177 +306,7 @@ func (m *Manager) DiscoverAndAddClusterNodes(ctx context.Context, primaryEndpoin
 
 	logger.Info(fmt.Sprintf("Discovered %d cluster nodes", len(nodes)))
 
-	// Enable cluster mode before filtering
-	m.mu.Lock()
-	m.isClusterMode = true
-
-	// Update all existing proxy instances to enable cluster mode
-	// This is critical because primary endpoint proxies were created before cluster discovery
-	for _, proxy := range m.proxies {
-		proxy.isClusterMode = true
-	}
-	logger.Debug(fmt.Sprintf("Enabled cluster mode on %d existing proxy instances", len(m.proxies)))
-	m.mu.Unlock()
-
-	// Strategy:
-	// 1. Primary endpoint is already mapped to localhost:6379 (or startPort)
-	// 2. For each node discovered via CLUSTER NODES, create a proxy if it doesn't exist
-	// 3. Use sequential local ports (6380, 6381, etc.) for each additional node
-	// 4. Map each node's cluster bus port to its corresponding local proxy address
-
-	logger.Debug(fmt.Sprintf("Processing %d discovered nodes for proxy creation and cluster bus port mapping", len(nodes)))
-
-	// First, find which nodes need proxies created (skip primary endpoint)
-	primaryRemoteAddr := fmt.Sprintf("%s:%d", primaryEndpoint.Host, primaryEndpoint.Port)
-	primaryLocalAddr := fmt.Sprintf("%s:%d", m.config.LocalAddr, startPort)
-
-	// Verify primary endpoint proxy exists
-	m.mu.Lock()
-	if existingLocalAddr, exists := m.nodeMap[primaryRemoteAddr]; exists {
-		primaryLocalAddr = existingLocalAddr
-		logger.Debug(fmt.Sprintf("Primary endpoint proxy exists: %s -> %s", primaryRemoteAddr, primaryLocalAddr))
-	} else {
-		logger.Debug(fmt.Sprintf("Primary endpoint proxy not found in nodeMap, will create at %s", primaryLocalAddr))
-	}
-	m.mu.Unlock()
-
-	// Create proxies for each discovered node and map their cluster bus ports
-	addedCount := 0
-	currentPort := startPort + 1 // Start from next port after primary (6380, 6381, etc.)
-	nodeIndexToLocalAddr := make(map[int]string)
-
-	// Map primary node first (if we can identify it)
-	for i, node := range nodes {
-		nodeIP := extractHost(node.Address)
-		primaryIP := primaryEndpoint.Host
-		if nodeIP == primaryIP {
-			nodeIndexToLocalAddr[i] = primaryLocalAddr
-			logger.Debug(fmt.Sprintf("Mapped primary node %s to primary proxy: %s", node.ID[:8], primaryLocalAddr))
-			break
-		}
-	}
-
-	// Process all nodes to create proxies and map cluster bus ports
-	m.mu.Lock()
-	logger.Debug(fmt.Sprintf("Current nodeMap has %d entries before processing", len(m.nodeMap)))
-	m.mu.Unlock()
-
-	mappedCount := 0
-	for i, node := range nodes {
-		nodeIP := extractHost(node.Address)
-		clientRemoteAddr := fmt.Sprintf("%s:%d", nodeIP, 6379) // Use standard client port 6379
-
-		logger.Debug(fmt.Sprintf("Processing node %d/%d: %s (IP: %s, cluster bus port: %d)",
-			i+1, len(nodes), node.ID[:8], nodeIP, node.ClusterBusPort))
-
-		// Get or create local proxy address for this node
-		// IMPORTANT: Create a separate proxy for EACH node, even if they share the same IP,
-		// because each node has a unique cluster bus port that CLUSTER SLOTS will return
-		var localAddr string
-
-		// Check if this is the primary endpoint node
-		if nodeIP == primaryEndpoint.Host {
-			// Use primary proxy for primary endpoint node
-			localAddr = primaryLocalAddr
-			m.mu.Lock()
-			m.nodeMap[clientRemoteAddr] = localAddr
-			nodeIndexToLocalAddr[i] = localAddr
-			m.mu.Unlock()
-			logger.Debug(fmt.Sprintf("Using primary proxy for node %s: %s -> %s", node.ID[:8], clientRemoteAddr, localAddr))
-		} else {
-			// For non-primary nodes, check if we already created a proxy for this specific node
-			// Use cluster bus port as part of the key to ensure each node gets its own proxy
-			clusterBusKey := fmt.Sprintf("%s:bus:%d", nodeIP, node.ClusterBusPort)
-
-			m.mu.Lock()
-			if existingLocalAddr, exists := m.nodeMap[clusterBusKey]; exists {
-				// Proxy already exists for this specific node (identified by cluster bus port)
-				localAddr = existingLocalAddr
-				nodeIndexToLocalAddr[i] = localAddr
-				m.mu.Unlock()
-				logger.Debug(fmt.Sprintf("Node %s proxy already exists (via cluster bus key): %s -> %s",
-					node.ID[:8], clusterBusKey, localAddr))
-			} else {
-				// Create a new proxy for this specific node
-				localPort := currentPort
-				currentPort++
-				m.mu.Unlock()
-
-				// Check if local port is already in use
-				if m.isPortInUse(localPort) {
-					logger.Error(fmt.Sprintf("Port %d is already in use, skipping proxy creation for node %s", localPort, node.ID[:8]))
-					continue
-				}
-
-				localAddr = fmt.Sprintf("%s:%d", m.config.LocalAddr, localPort)
-
-				// For cluster nodes, connect via their cluster bus port
-				// In GCP Memorystore clusters, each node is accessible via its unique cluster bus port
-				remotePort := node.ClusterBusPort
-				if remotePort == 0 {
-					// Fallback to client port if cluster bus port is not available
-					remotePort = node.Port
-					if remotePort == 0 {
-						remotePort = 6379 // Final fallback
-					}
-					logger.Debug(fmt.Sprintf("Node %s has no cluster bus port, using client port %d", node.ID[:8], remotePort))
-				}
-
-				endpoint := discovery.Endpoint{
-					Host: nodeIP,
-					Port: remotePort,
-					Type: fmt.Sprintf("cluster-%s", node.Role),
-				}
-
-				actualRemoteAddr := fmt.Sprintf("%s:%d", nodeIP, remotePort)
-				logger.Debug(fmt.Sprintf("Creating proxy for node %s: %s -> %s (cluster bus port: %d)",
-					node.ID[:8], actualRemoteAddr, localAddr, node.ClusterBusPort))
-
-				// Create the proxy
-				proxyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				err := m.AddProxy(proxyCtx, endpoint, localPort)
-				cancel()
-
-				if err != nil {
-					logger.Error(fmt.Sprintf("Failed to create proxy for node %s (%s:%d): %v", node.ID[:8], nodeIP, remotePort, err))
-					continue
-				}
-
-				m.mu.Lock()
-				// Map both client address and cluster bus key to this proxy
-				m.nodeMap[clientRemoteAddr] = localAddr
-				m.nodeMap[clusterBusKey] = localAddr
-				nodeIndexToLocalAddr[i] = localAddr
-				m.mu.Unlock()
-
-				logger.Info(fmt.Sprintf("Created proxy for node %s: %s -> %s (%s)",
-					node.ID[:8], clientRemoteAddr, localAddr, node.Role))
-				addedCount++
-			}
-		}
-
-		// Map cluster bus port to this node's local proxy address
-		if localAddr != "" && node.ClusterBusPort > 0 {
-			m.mu.Lock()
-			clusterBusAddr := net.JoinHostPort(nodeIP, fmt.Sprintf("%d", node.ClusterBusPort))
-			m.nodeMap[clusterBusAddr] = localAddr
-			m.mu.Unlock()
-			mappedCount++
-			logger.Debug(fmt.Sprintf("✓ Mapped cluster bus address %s -> %s (node: %s)",
-				clusterBusAddr, localAddr, node.ID[:8]))
-		} else {
-			if node.ClusterBusPort == 0 {
-				logger.Debug(fmt.Sprintf("Node %s has no cluster bus port, skipping mapping", node.ID[:8]))
-			}
-		}
-	}
-
-	m.mu.Lock()
-	logger.Info(fmt.Sprintf("Created %d additional proxies, mapped %d cluster bus port addresses", addedCount, mappedCount))
-	logger.Debug(fmt.Sprintf("Final nodeMap has %d entries: %v", len(m.nodeMap), getKeys(m.nodeMap)))
-	m.mu.Unlock()
-
-	return addedCount, nil
+	return m.reconcileNodes(ctx, nodes, startPort)
 }
 
 // buildAuthCommand constructs a RESP AUTH command for the given credential
@@ -486,25 +342,6 @@ func sendAuthCommand(conn net.Conn, authCmd string) error {
 func (m *Manager) authenticatePasswordOnConn(conn net.Conn, password string) error {
 	authCmd := buildAuthCommand(password)
 	return sendAuthCommand(conn, authCmd)
-}
-
-// authenticateIAMOnConn performs IAM authentication on a connection
-func (m *Manager) authenticateIAMOnConn(ctx context.Context, conn net.Conn) error {
-	token, err := m.tokenSource.GetToken(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get IAM token: %w", err)
-	}
-
-	authCmd := buildAuthCommand(token)
-	return sendAuthCommand(conn, authCmd)
-}
-
-// extractHost extracts the host part from "host:port" address
-func extractHost(address string) string {
-	if idx := strings.LastIndex(address, ":"); idx != -1 {
-		return address[:idx]
-	}
-	return address
 }
 
 // Start starts the proxy server
@@ -577,29 +414,32 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	defer p.connections.Done()
 	defer clientConn.Close()
 
-	logger.Debug(fmt.Sprintf("New connection from %s to %s", clientConn.RemoteAddr(), p.remoteAddr))
+	settings := p.connectionSettings()
+	logger.Debug(fmt.Sprintf("New connection from %s to %s", clientConn.RemoteAddr(), settings.remoteAddr))
 
 	// Connect to remote Valkey instance
 	var remoteConn net.Conn
 	var err error
 
-	if p.tlsConfig != nil {
+	if settings.tlsConfig != nil {
 		// Establish TLS connection
-		logger.Debug(fmt.Sprintf("Establishing TLS connection to %s", p.remoteAddr))
+		logger.Debug(fmt.Sprintf("Establishing TLS connection to %s", settings.remoteAddr))
 		dialer := &net.Dialer{
 			Timeout: 5 * time.Second,
 		}
-		remoteConn, err = tls.DialWithDialer(dialer, "tcp", p.remoteAddr, p.tlsConfig)
+		remoteConn, err = tls.DialWithDialer(dialer, "tcp", settings.remoteAddr, settings.tlsConfig)
 		if err != nil {
 			logger.Error(fmt.Sprintf("Failed to establish TLS connection to remote: %v", err))
+			p.requestRefresh()
 			return
 		}
 		logger.Debug(fmt.Sprintf("TLS handshake completed successfully, local=%s remote=%s", remoteConn.LocalAddr(), remoteConn.RemoteAddr()))
 	} else {
 		// Plain TCP connection
-		remoteConn, err = net.DialTimeout("tcp", p.remoteAddr, 5*time.Second)
+		remoteConn, err = net.DialTimeout("tcp", settings.remoteAddr, 5*time.Second)
 		if err != nil {
 			logger.Error(fmt.Sprintf("Failed to connect to remote: %v", err))
+			p.requestRefresh()
 			return
 		}
 		logger.Debug(fmt.Sprintf("Connected to remote, local=%s remote=%s", remoteConn.LocalAddr(), remoteConn.RemoteAddr()))
@@ -629,24 +469,26 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 
 	// Perform authentication based on configuration
 	// Password auth takes precedence over IAM auth
-	if p.authPassword != "" {
+	if settings.authPassword != "" {
 		// Password authentication (for Redis instances)
-		if err := p.authenticatePassword(remoteConn, p.authPassword); err != nil {
+		if err := p.authenticatePassword(remoteConn, settings.authPassword); err != nil {
 			logger.Error(fmt.Sprintf("Password authentication failed: %v", err))
+			p.requestRefresh()
 			return
 		}
 		logger.Debug("Password authentication successful")
-	} else if p.tokenSource != nil {
+	} else if settings.tokenSource != nil {
 		// IAM authentication (for Valkey with IAM_AUTH authorization mode)
-		if err := p.authenticateIAM(remoteConn); err != nil {
+		if err := authenticateIAM(remoteConn, settings.tokenSource); err != nil {
 			logger.Error(fmt.Sprintf("IAM authentication failed: %v", err))
+			p.requestRefresh()
 			return
 		}
 		logger.Debug("IAM authentication successful")
 	}
 
 	// Choose connection handling strategy based on cluster mode
-	if p.isClusterMode {
+	if settings.isClusterMode {
 		// Cluster mode: intercept server responses and rewrite MOVED/ASK redirects
 		p.handleClusterConnection(clientConn, remoteConn)
 	} else {
@@ -777,7 +619,7 @@ func (p *Proxy) handleSimpleConnection(clientConn, remoteConn net.Conn) {
 
 	// Server -> Proxy -> Client
 	go func() {
-		err := p.copyAndTrace(remoteConn, clientConn, "SERVER->PROXY", "PROXY->CLIENT")
+		err := p.proxyServerResponses(remoteConn, clientConn, false)
 		errChan <- err
 	}()
 
@@ -815,13 +657,16 @@ func (p *Proxy) handleClusterConnection(clientConn, remoteConn net.Conn) {
 }
 
 // proxyServerResponses reads RESP responses from server and rewrites MOVED/ASK redirects
-func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn) error {
+func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn, inspectTopology ...bool) error {
 	respReader := NewRESPReader(serverConn)
 
 	for {
 		// Read a RESP value from the server
 		value, err := respReader.ReadValue()
 		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				p.requestRefresh()
+			}
 			// Treat connection closure errors (EOF, closed connection, etc.) as expected
 			if isConnectionClosedError(err) {
 				return io.EOF
@@ -839,52 +684,11 @@ func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn) error {
 		// Log RESP value type for debugging
 		logger.Debug(fmt.Sprintf("Processing RESP value: Type=%c, ArrayLen=%d, Null=%v", byte(value.Type), len(value.Array), value.Null))
 
-		// Check if this is a redirect error (MOVED or ASK) and rewrite if needed
-		if value.IsRedirectError() {
-			if value.RewriteRedirectError(p.nodeMap) {
-				redirectType := "MOVED"
-				if strings.HasPrefix(value.Str, "ASK ") {
-					redirectType = "ASK"
-				}
-				logger.Debug(fmt.Sprintf("Rewrote %s redirect: %s", redirectType, value.Str))
-			} else {
-				logger.Debug(fmt.Sprintf("Redirect not rewritten (node not in map): %s", value.Str))
-			}
+		if needsDiscovery(value) {
+			p.requestRefresh()
 		}
-
-		// Check if this is a CLUSTER SLOTS response and rewrite addresses if needed
-		// CLUSTER SLOTS returns an array of arrays where each sub-array contains [start, end, master_info, ...replicas]
-		if value.Type == Array && len(value.Array) > 0 {
-			logger.Debug(fmt.Sprintf("Received array response with %d elements, type check: %v", len(value.Array), value.Type == Array))
-
-			// Try to detect if this looks like CLUSTER SLOTS: first element should be an array with at least slot info
-			isClusterSlots := false
-			if len(value.Array) > 0 && value.Array[0].Type == Array && len(value.Array[0].Array) >= 2 {
-				// First element should be [start_slot (integer), end_slot (integer), ...]
-				firstElem := value.Array[0]
-				logger.Debug(fmt.Sprintf("First element is array with %d sub-elements, checking types...", len(firstElem.Array)))
-				if len(firstElem.Array) >= 2 && firstElem.Array[0].Type == Integer && firstElem.Array[1].Type == Integer {
-					isClusterSlots = true
-					logger.Debug(fmt.Sprintf("Detected CLUSTER SLOTS format (start=%d, end=%d)", firstElem.Array[0].Int, firstElem.Array[1].Int))
-				}
-			}
-
-			if isClusterSlots {
-				logger.Debug(fmt.Sprintf("CLUSTER SLOTS detected (array with %d slot ranges), nodeMap has %d entries:", len(value.Array), len(p.nodeMap)))
-				for remote, local := range p.nodeMap {
-					logger.Debug(fmt.Sprintf("  nodeMap[%s] = %s", remote, local))
-				}
-			}
-
-			// Always try to rewrite if it's an array (RewriteClusterSlots will check internally)
-			changed := value.RewriteClusterSlots(p.nodeMap)
-			if isClusterSlots {
-				if changed {
-					logger.Debug(fmt.Sprintf("✓ Rewrote CLUSTER SLOTS response addresses (nodeMap has %d entries)", len(p.nodeMap)))
-				} else {
-					logger.Debug(fmt.Sprintf("✗ CLUSTER SLOTS response not rewritten (nodeMap has %d entries)", len(p.nodeMap)))
-				}
-			}
+		if len(inspectTopology) == 0 || inspectTopology[0] {
+			p.rewriteWithRefresh(value)
 		}
 
 		// Serialize and send to client
@@ -902,12 +706,12 @@ func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn) error {
 }
 
 // authenticateIAM performs IAM authentication with Valkey
-func (p *Proxy) authenticateIAM(conn net.Conn) error {
+func authenticateIAM(conn net.Conn, tokenSource *auth.IAMTokenProvider) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	// Get IAM token
-	token, err := p.tokenSource.GetToken(ctx)
+	token, err := tokenSource.GetToken(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get IAM token: %w", err)
 	}
