@@ -88,6 +88,13 @@ func (s *Server) SetReady(proxyCount int) {
 	s.proxyCount = proxyCount
 }
 
+// SetNotReady preserves liveness while discovery is unavailable or incomplete.
+func (s *Server) SetNotReady() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ready = false
+}
+
 // handleLiveness handles /livez and /healthz endpoints (liveness probe)
 func (s *Server) handleLiveness(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -132,6 +139,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Ready:      ready,
 		Uptime:     uptime.String(),
 		ProxyCount: proxyCount,
+	}
+	if !ready {
+		status.Status = "not ready"
 	}
 
 	w.Header().Set("Content-Type", "application/json")

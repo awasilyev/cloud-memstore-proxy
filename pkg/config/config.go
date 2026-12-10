@@ -1,5 +1,7 @@
 package config
 
+import "time"
+
 // InstanceType represents the type of Memorystore instance
 type InstanceType string
 
@@ -18,7 +20,8 @@ type Config struct {
 	APITimeout    int // Timeout for GCP API calls in seconds
 	Verbose       bool
 	TLSSkipVerify bool
-	Tracing       bool // Enable tracing mode to log all Redis protocol commands
+	Tracing       bool          // Enable tracing mode to log all Redis protocol commands
+	RefreshWait   time.Duration // Maximum wait for topology recovery before TRYAGAIN; zero disables waiting.
 }
 
 // NewConfig creates a new configuration with default values
@@ -32,5 +35,6 @@ func NewConfig() *Config {
 		Verbose:       false,
 		TLSSkipVerify: false, // Verify against the instance CA from the Memorystore API
 		Tracing:       false,
+		RefreshWait:   time.Second,
 	}
 }

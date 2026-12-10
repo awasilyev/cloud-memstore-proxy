@@ -56,6 +56,18 @@ func TestJoinCerts(t *testing.T) {
 	}
 }
 
+func TestValkeyInstanceClusterMode(t *testing.T) {
+	for raw, want := range map[string]bool{`{}`: true, `{"mode":"CLUSTER"}`: true, `{"mode":"CLUSTER_DISABLED"}`: false, `{"mode":"STANDALONE"}`: false} {
+		var inst ValKeyInstance
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatal(err)
+		}
+		if got := isClusterMode(inst.Mode); got != want {
+			t.Fatalf("%s: cluster=%v", raw, got)
+		}
+	}
+}
+
 func TestValkeyInstanceServerCaMode(t *testing.T) {
 	var inst ValKeyInstance
 	if err := json.Unmarshal([]byte(`{"transitEncryptionMode":"SERVER_AUTHENTICATION","serverCaMode":"GOOGLE_MANAGED_PER_INSTANCE_CA"}`), &inst); err != nil {

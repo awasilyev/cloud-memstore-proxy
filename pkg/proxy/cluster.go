@@ -3,7 +3,9 @@ package proxy
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,7 @@ type ClusterNode struct {
 	ID             string
 	Address        string // IP:client_port format (e.g., "10.96.0.3:6379")
 	Port           int    // Client port
-	ClusterBusPort int    // Cluster bus port (used by CLUSTER SLOTS)
+	ClusterBusPort int    // Gossip bus port; never used for client connections.
 	Flags          string // master, replica, myself, etc.
 	Role           string // master or replica
 }
@@ -64,8 +66,11 @@ func DiscoverClusterTopology(conn net.Conn) ([]ClusterNode, error) {
 	}
 
 	// Read the actual data
+	if length < 0 || length > 16*1024*1024 {
+		return nil, fmt.Errorf("invalid topology length %d", length)
+	}
 	data := make([]byte, length)
-	if _, err := reader.Read(data); err != nil {
+	if _, err := io.ReadFull(reader, data); err != nil {
 		return nil, fmt.Errorf("failed to read data: %w", err)
 	}
 
@@ -110,40 +115,18 @@ func parseClusterNodes(output string) ([]ClusterNode, error) {
 
 		logger.Debug(fmt.Sprintf("Raw CLUSTER NODES address field: '%s'", addressField))
 
-		// Parse address field: "ip:cluster_bus_port@client_port" or "ip:cluster_bus_port@client_port,hostname"
-		// Format: cluster_bus_port is for cluster communication (CLUSTER SLOTS), client_port is for client connections
-		address := addressField
-		var clientPort, clusterBusPort int
-
-		// Extract client port (after @) - this is what we use for proxy connections
-		if idx := strings.Index(address, "@"); idx != -1 {
-			afterAt := address[idx+1:]
-			// Remove hostname if present (format: "@cport,hostname")
-			if commaIdx := strings.Index(afterAt, ","); commaIdx != -1 {
-				afterAt = afterAt[:commaIdx]
-			}
-			if _, err := fmt.Sscanf(afterAt, "%d", &clientPort); err != nil {
-				logger.Debug(fmt.Sprintf("Failed to parse client port from %s: %v", addressField, err))
-			}
-			address = address[:idx] // Now address is "ip:cluster_bus_port"
-		} else {
-			// If no @, assume the port is the client port (fallback)
-			clientPort = 6379
+		// Redis/Valkey advertise ip:client-port@bus-port[,hostname].
+		address := strings.SplitN(addressField, ",", 2)[0]
+		address, bus, _ := strings.Cut(address, "@")
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("invalid cluster address %q: %w", addressField, err)
 		}
-
-		// Remove hostname if present in cluster bus address part
-		if idx := strings.Index(address, ","); idx != -1 {
-			address = address[:idx]
+		clientPort, err := strconv.Atoi(port)
+		if err != nil || clientPort < 0 || clientPort > 65535 {
+			return nil, fmt.Errorf("invalid client port in %q", addressField)
 		}
-
-		// Extract cluster bus port from address (this is what CLUSTER SLOTS returns)
-		parts := strings.Split(address, ":")
-		if len(parts) == 2 {
-			if _, err := fmt.Sscanf(parts[1], "%d", &clusterBusPort); err != nil {
-				logger.Debug(fmt.Sprintf("Failed to parse cluster bus port from %s: %v", address, err))
-				continue
-			}
-		}
+		clusterBusPort, _ := strconv.Atoi(bus)
 
 		// Determine role
 		role := "replica"
@@ -152,7 +135,7 @@ func parseClusterNodes(output string) ([]ClusterNode, error) {
 		}
 
 		// Create client address for proxy connections
-		clientAddr := fmt.Sprintf("%s:%d", parts[0], clientPort)
+		clientAddr := net.JoinHostPort(host, strconv.Itoa(clientPort))
 
 		node := ClusterNode{
 			ID:             nodeID,
@@ -170,32 +153,4 @@ func parseClusterNodes(output string) ([]ClusterNode, error) {
 	}
 
 	return nodes, nil
-}
-
-// FilterUniqueNodes removes duplicate nodes (by address) and the current node (with "myself" flag)
-func FilterUniqueNodes(nodes []ClusterNode, currentAddress string) []ClusterNode {
-	seen := make(map[string]bool)
-	unique := make([]ClusterNode, 0, len(nodes))
-
-	for _, node := range nodes {
-		// Skip the current node (already has a proxy)
-		if node.Address == currentAddress {
-			continue
-		}
-
-		// Skip nodes with "myself" flag
-		if strings.Contains(node.Flags, "myself") {
-			continue
-		}
-
-		// Skip duplicates
-		if seen[node.Address] {
-			continue
-		}
-
-		seen[node.Address] = true
-		unique = append(unique, node)
-	}
-
-	return unique
 }

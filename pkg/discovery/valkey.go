@@ -25,6 +25,13 @@ type ValKeyInstance struct {
 	Endpoints             []InstanceEndpoint  `json:"endpoints,omitempty"`
 	ServerCaCerts         []CertInfo          `json:"serverCaCerts,omitempty"`
 	ServerCaMode          string              `json:"serverCaMode,omitempty"`
+	Mode                  string              `json:"mode,omitempty"`
+}
+
+// isClusterMode reports whether a Valkey instance mode serves the cluster protocol.
+// CLUSTER is the API default; CLUSTER_DISABLED (and deprecated STANDALONE) are not clusters.
+func isClusterMode(mode string) bool {
+	return mode != "CLUSTER_DISABLED" && mode != "STANDALONE"
 }
 
 // perInstanceCAMode is the Memorystore server CA mode where each instance has its own CA
@@ -79,6 +86,7 @@ func (d *GCPDiscoverer) DiscoverInstance(ctx context.Context, instanceName strin
 		Endpoints:             make([]Endpoint, 0),
 		TransitEncryptionMode: instance.TransitEncryptionMode,
 		AuthorizationMode:     instance.AuthorizationMode,
+		ClusterMode:           isClusterMode(instance.Mode),
 	}
 
 	// Determine if TLS is required based on transit encryption mode

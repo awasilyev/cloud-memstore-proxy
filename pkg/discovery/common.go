@@ -24,6 +24,7 @@ type InstanceInfo struct {
 	// verifies against CACertificate identifies the instance without a hostname check.
 	PerInstanceCA bool
 	AuthPassword  string // For Redis instances with password auth
+	ClusterMode   bool   // Valkey cluster mode enabled (CLUSTER NODES/SLOTS available)
 }
 
 // Discoverer interface for discovering Memorystore endpoints
