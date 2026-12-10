@@ -54,6 +54,9 @@ func NewRESPReader(r io.Reader) *RESPReader {
 	}
 }
 
+// Buffered returns the number of bytes already read from the connection but not yet parsed.
+func (r *RESPReader) Buffered() int { return r.reader.Buffered() }
+
 // ReadValue reads and parses a single RESP value
 func (r *RESPReader) ReadValue() (*RESPValue, error) {
 	typeByte, err := r.reader.ReadByte()

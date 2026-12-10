@@ -14,15 +14,19 @@ type refreshCoordinator struct {
 	stopped     bool
 	running     bool
 	minInterval time.Duration
-	baseDelay   time.Duration
-	maxDelay    time.Duration
-	jitter      func() float64
+	// cooldown spaces recovery cycles after a success, so a stream of errors from
+	// routine events cannot turn into steady discovery API traffic.
+	cooldown  time.Duration
+	baseDelay time.Duration
+	maxDelay  time.Duration
+	jitter    func() float64
 }
 
 func newRefreshCoordinator() *refreshCoordinator {
 	return &refreshCoordinator{
 		requests:    make(chan struct{}, 1),
 		minInterval: time.Second,
+		cooldown:    5 * time.Second,
 		baseDelay:   time.Second,
 		maxDelay:    30 * time.Second,
 		jitter:      rand.Float64,
@@ -104,7 +108,7 @@ func (r *refreshCoordinator) run(ctx context.Context, discover func(context.Cont
 			r.done = nil
 		}
 	}()
-	var lastAttempt time.Time
+	var lastAttempt, lastSuccess time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,11 +118,13 @@ func (r *refreshCoordinator) run(ctx context.Context, discover func(context.Cont
 		failures := 0
 		for {
 			// Also bound repeated successful-but-stale responses during a traffic burst.
-			if !waitRefresh(ctx, r.minInterval-time.Since(lastAttempt)) {
+			delay := max(r.minInterval-time.Since(lastAttempt), r.cooldown-time.Since(lastSuccess))
+			if !waitRefresh(ctx, delay) {
 				return
 			}
 			lastAttempt = time.Now()
 			if err := discover(ctx); err == nil {
+				lastSuccess = time.Now()
 				r.complete()
 				break
 			}

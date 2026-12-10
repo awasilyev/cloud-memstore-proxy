@@ -3,10 +3,12 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/awasilyev/cloud-memstore-proxy/pkg/auth"
 	"github.com/awasilyev/cloud-memstore-proxy/pkg/discovery"
@@ -71,6 +73,9 @@ func (m *Manager) ProxyCount() int {
 // RefreshEndpoints updates discovery/read endpoints without changing their local ports.
 // Credentials and TLS settings must be configured before this call.
 func (m *Manager) RefreshEndpoints(ctx context.Context, endpoints []discovery.Endpoint) error {
+	if err := m.ensureTokenSource(ctx); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	activeTypes := make(map[string]bool)
@@ -84,7 +89,7 @@ func (m *Manager) RefreshEndpoints(ctx context.Context, endpoints []discovery.En
 			}
 		}
 		if target == nil {
-			if err := m.addProxyLocked(ctx, endpoint, m.config.StartPort+i); err != nil {
+			if err := m.addProxyLocked(endpoint, m.config.StartPort+i); err != nil {
 				return err
 			}
 			target = m.proxies[len(m.proxies)-1]
@@ -111,10 +116,30 @@ func (m *Manager) updateTargetLocked(p *Proxy, endpoint discovery.Endpoint) {
 	p.tlsConfig = m.tlsConfigFor(endpoint.Host)
 	p.authPassword = m.authPassword
 	p.tokenSource = m.tokenSource
-	p.isClusterMode = m.isClusterMode || m.authorizationMode == "IAM_AUTH"
+	p.isClusterMode = m.isClusterMode
+}
+
+// maxPortProbes bounds the search for a free local port when a node listener is created.
+const maxPortProbes = 100
+
+// addNodeProxyLocked creates a node listener, skipping local ports already taken by
+// other processes (e.g. a second proxy sidecar or the health server).
+func (m *Manager) addNodeProxyLocked(endpoint discovery.Endpoint) error {
+	for attempt := 0; ; attempt++ {
+		err := m.addProxyLocked(endpoint, m.nextNodePort)
+		if m.nextNodePort != 0 {
+			m.nextNodePort++
+		}
+		if err == nil || m.nextNodePort == 0 || !errors.Is(err, syscall.EADDRINUSE) || attempt+1 >= maxPortProbes || m.nextNodePort > 65535 {
+			return err
+		}
+	}
 }
 
 func (m *Manager) reconcileNodes(ctx context.Context, nodes []ClusterNode, startPort int) (int, error) {
+	if err := m.ensureTokenSource(ctx); err != nil {
+		return 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.nextNodePort < startPort {
@@ -124,7 +149,8 @@ func (m *Manager) reconcileNodes(ctx context.Context, nodes []ClusterNode, start
 	active := make(map[string]bool)
 	added := 0
 	for _, node := range nodes {
-		if !usableNodeFlags(node.Flags) {
+		// Nodes in fail/fail? state stay mapped: CLUSTER SLOTS may still list them.
+		if !reachableNodeFlags(node.Flags) {
 			continue
 		}
 		host, port, err := net.SplitHostPort(node.Address)
@@ -138,11 +164,8 @@ func (m *Manager) reconcileNodes(ctx context.Context, nodes []ClusterNode, start
 		endpoint := discovery.Endpoint{Host: host, Port: remotePort, Type: "cluster-" + node.Role}
 		p := m.nodeProxies[node.ID]
 		if p == nil {
-			if err := m.addProxyLocked(ctx, endpoint, m.nextNodePort); err != nil {
+			if err := m.addNodeProxyLocked(endpoint); err != nil {
 				return added, err
-			}
-			if m.nextNodePort != 0 {
-				m.nextNodePort++
 			}
 			p = m.proxies[len(m.proxies)-1]
 			m.nodeProxies[node.ID] = p
@@ -174,12 +197,23 @@ func (m *Manager) reconcileNodes(ctx context.Context, nodes []ClusterNode, start
 	return added, nil
 }
 
-func usableNodeFlags(flags string) bool {
+// reachableNodeFlags reports whether a node has a usable client address.
+func reachableNodeFlags(flags string) bool {
 	for _, flag := range strings.Split(flags, ",") {
 		switch flag {
-		case "fail", "fail?", "noaddr", "handshake":
+		case "noaddr", "handshake":
 			return false
 		}
 	}
 	return true
+}
+
+func failedNodeFlags(flags string) bool {
+	for _, flag := range strings.Split(flags, ",") {
+		switch flag {
+		case "fail", "fail?":
+			return true
+		}
+	}
+	return false
 }

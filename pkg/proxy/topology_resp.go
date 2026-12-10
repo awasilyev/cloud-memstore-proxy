@@ -41,15 +41,57 @@ func cloneRESP(v RESPValue) RESPValue {
 	return v
 }
 
+// isTopologyResponse only matches complete, well-formed topology shapes: a loose
+// match would turn ordinary replies (SLOWLOG GET, Lua tables) into TRYAGAIN.
 func isTopologyResponse(v *RESPValue) bool {
-	if v.IsRedirectError() || (v.Type == BulkString && looksLikeClusterNodes(v.Str)) {
+	if v.IsRedirectError() {
 		return true
 	}
-	if v.Type != Array || len(v.Array) == 0 || (v.Array[0].Type != Array && v.Array[0].Type != Map) {
+	if _, ok := clusterNodesText(v); ok {
+		return true
+	}
+	if v.Type != Array || len(v.Array) == 0 {
 		return false
 	}
-	first := v.Array[0].Array
-	return looksLikeShards(first) || (len(first) >= 3 && first[0].Type == Integer && first[1].Type == Integer)
+	if first := &v.Array[0]; (first.Type == Array || first.Type == Map) && looksLikeShards(first.Array) {
+		return true
+	}
+	return looksLikeSlots(v)
+}
+
+// looksLikeSlots matches CLUSTER SLOTS: [[start, end, [ip, port, id, ...], ...], ...].
+func looksLikeSlots(v *RESPValue) bool {
+	for i := range v.Array {
+		slotRange := &v.Array[i]
+		if slotRange.Type != Array || len(slotRange.Array) < 3 {
+			return false
+		}
+		start, end := &slotRange.Array[0], &slotRange.Array[1]
+		if start.Type != Integer || end.Type != Integer || start.Int < 0 || start.Int > end.Int || end.Int > 16383 {
+			return false
+		}
+		for j := 2; j < len(slotRange.Array); j++ {
+			node := &slotRange.Array[j]
+			if node.Type != Array || len(node.Array) < 3 || node.Array[0].Type != BulkString ||
+				node.Array[1].Type != Integer || node.Array[2].Type != BulkString {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// CLUSTER NODES is a bulk string in RESP2 and a "txt" verbatim string in RESP3.
+func clusterNodesText(v *RESPValue) (string, bool) {
+	text := v.Str
+	switch {
+	case v.Type == BulkString && !v.Null:
+	case v.Type == VerbatimString && strings.HasPrefix(text, "txt:"):
+		text = text[len("txt:"):]
+	default:
+		return "", false
+	}
+	return text, looksLikeClusterNodes(text)
 }
 
 func needsDiscovery(v *RESPValue) bool {
@@ -64,9 +106,10 @@ func needsDiscovery(v *RESPValue) bool {
 	if v.Type != Error && v.Type != BlobError {
 		return false
 	}
+	// READONLY is routine on replica endpoints and is not a topology signal.
 	code, _, _ := strings.Cut(v.Str, " ")
 	switch code {
-	case "NOAUTH", "WRONGPASS", "READONLY", "MASTERDOWN", "CLUSTERDOWN":
+	case "NOAUTH", "WRONGPASS", "MASTERDOWN", "CLUSTERDOWN":
 		return true
 	}
 	return false
@@ -103,7 +146,7 @@ func (p *Proxy) rewriteWithRefresh(v *RESPValue) {
 	}
 }
 
-// Detect RESP2/RESP3 topology response shapes without modifying ordinary aggregates.
+// rewriteTopologyInPlace expects a value accepted by isTopologyResponse.
 func rewriteTopologyInPlace(v *RESPValue, nodeMap map[string]string) error {
 	if v.IsRedirectError() {
 		if !v.RewriteRedirectError(nodeMap) {
@@ -111,58 +154,21 @@ func rewriteTopologyInPlace(v *RESPValue, nodeMap map[string]string) error {
 		}
 		return nil
 	}
-	if v.Type == BulkString && looksLikeClusterNodes(v.Str) {
-		lines := strings.Split(strings.TrimSpace(v.Str), "\n")
-		rewritten := make([]string, 0, len(lines))
-		for _, line := range lines {
-			fields := strings.Fields(line)
-			if len(fields) < 8 {
-				return fmt.Errorf("invalid cluster node")
-			}
-			if !usableNodeFlags(fields[2]) {
-				continue
-			}
-			address := strings.SplitN(strings.SplitN(fields[1], ",", 2)[0], "@", 2)[0]
-			local, ok := nodeMap[address]
-			if !ok {
-				return fmt.Errorf("unmapped cluster node")
-			}
-			// No remote hostname or usable gossip address should escape to clients.
-			fields[1] = local + "@0"
-			for j := 8; j < len(fields); j++ {
-				// Migration/import annotations contain node IDs, not dialable endpoints.
-				if strings.Contains(fields[j], ":") {
-					return fmt.Errorf("unexpected cluster node metadata")
-				}
-			}
-			rewritten = append(rewritten, strings.Join(fields, " "))
+	if text, ok := clusterNodesText(v); ok {
+		rewritten, err := rewriteClusterNodes(text, nodeMap)
+		if err != nil {
+			return err
 		}
-		if len(rewritten) == 0 {
-			return fmt.Errorf("no usable cluster nodes")
-		}
-		v.Str = strings.Join(rewritten, "\n") + "\n"
+		v.Str = v.Str[:len(v.Str)-len(text)] + rewritten
 		return nil
 	}
-	if v.Type != Array || len(v.Array) == 0 || (v.Array[0].Type != Array && v.Array[0].Type != Map) {
-		return nil
-	}
-	first := v.Array[0].Array
-	if looksLikeShards(first) {
+	if looksLikeShards(v.Array[0].Array) {
 		return rewriteClusterShards(v, nodeMap)
 	}
-	if len(first) < 3 || first[0].Type != Integer || first[1].Type != Integer {
-		return nil
-	}
 	for i := range v.Array {
-		rangeValue := &v.Array[i]
-		if rangeValue.Type != Array || len(rangeValue.Array) < 3 {
-			return fmt.Errorf("invalid slot range")
-		}
-		for j := 2; j < len(rangeValue.Array); j++ {
-			node := &rangeValue.Array[j]
-			if node.Type != Array || len(node.Array) < 3 || node.Array[0].Type != BulkString || node.Array[1].Type != Integer {
-				return fmt.Errorf("invalid slot node")
-			}
+		slotRange := &v.Array[i]
+		for j := 2; j < len(slotRange.Array); j++ {
+			node := &slotRange.Array[j]
 			remote := net.JoinHostPort(node.Array[0].Str, strconv.FormatInt(node.Array[1].Int, 10))
 			local, ok := nodeMap[remote]
 			if !ok {
@@ -184,11 +190,47 @@ func rewriteTopologyInPlace(v *RESPValue, nodeMap map[string]string) error {
 	return nil
 }
 
-func looksLikeClusterNodes(value string) bool {
-	fields := strings.Fields(value)
-	if len(fields) < 8 || len(fields[0]) != 40 {
-		return false
+func rewriteClusterNodes(text string, nodeMap map[string]string) (string, error) {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	rewritten := make([]string, 0, len(lines))
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		address := strings.SplitN(strings.SplitN(fields[1], ",", 2)[0], "@", 2)[0]
+		local, ok := nodeMap[address]
+		if !ok {
+			// Failed or address-less nodes may legitimately be missing from the map.
+			if !reachableNodeFlags(fields[2]) || failedNodeFlags(fields[2]) {
+				continue
+			}
+			return "", fmt.Errorf("unmapped cluster node")
+		}
+		// No remote hostname or usable gossip address should escape to clients.
+		fields[1] = local + "@0"
+		for j := 8; j < len(fields); j++ {
+			// Migration/import annotations contain node IDs, not dialable endpoints.
+			if strings.Contains(fields[j], ":") {
+				return "", fmt.Errorf("unexpected cluster node metadata")
+			}
+		}
+		rewritten = append(rewritten, strings.Join(fields, " "))
 	}
-	_, err := hex.DecodeString(fields[0])
-	return err == nil && strings.Contains(fields[1], ":")
+	if len(rewritten) == 0 {
+		return "", fmt.Errorf("no usable cluster nodes")
+	}
+	return strings.Join(rewritten, "\n") + "\n", nil
+}
+
+// looksLikeClusterNodes requires every line to be a CLUSTER NODES record.
+func looksLikeClusterNodes(value string) bool {
+	lines := strings.Split(strings.TrimSpace(value), "\n")
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 8 || len(fields[0]) != 40 || !strings.Contains(fields[1], ":") {
+			return false
+		}
+		if _, err := hex.DecodeString(fields[0]); err != nil {
+			return false
+		}
+	}
+	return true
 }

@@ -264,7 +264,7 @@ func TestUnknownTopologyFailsClosedOnWire(t *testing.T) {
 		m.nodeMap = map[string]string{"10.96.0.3:11011": "127.0.0.1:16379"}
 		p := &Proxy{manager: m}
 		done := make(chan error, 1)
-		go func() { done <- p.proxyServerResponses(server, downstream, true) }()
+		go func() { done <- p.proxyServerResponses(server, downstream) }()
 		go func() { upstream.Write(value.Serialize()); upstream.Close() }()
 		client.SetReadDeadline(time.Now().Add(time.Second))
 		got, err := NewRESPReader(client).ReadValue()

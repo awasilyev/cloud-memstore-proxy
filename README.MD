@@ -61,13 +61,16 @@ docker run -d -p 6379:6379 \
 ### Backend restarts and topology changes
 
 Discovery is error-driven: there is no periodic API polling while healthy. Backend
-dial/authentication/disconnection failures, `NOAUTH`/`WRONGPASS`, `READONLY`,
-`MASTERDOWN`/`CLUSTERDOWN`, and unknown topology addresses request rediscovery of
-Memorystore API endpoints and IAM-enabled cluster topology. One refresh runs at a
+dial/authentication failures, `NOAUTH`/`WRONGPASS`, `MASTERDOWN`/`CLUSTERDOWN`, and
+unknown topology addresses request rediscovery of Memorystore API endpoints and, for
+Valkey cluster-mode instances, cluster topology. Routine events do not: upstream
+disconnects (idle timeouts, `QUIT`), `READONLY` from replicas, and connections to
+retired node listeners. One refresh runs at a
 time; concurrent requests join the same recovery cycle. Failed discovery retries
 without further application traffic, with exponential backoff and jitter (1-second
 base, 30-second cap; jitter selects 50–100% of each delay). Attempts start at least
-one second apart. Successful discovery stops retries until another error. This
+one second apart, and a new recovery cycle starts at least five seconds after the
+last successful one. Successful discovery stops retries until another error. This
 requires discovery API permissions throughout the proxy's lifetime. Idle/unused
 nodes may remain stale until accessed, and the first request after a change can fail.
 
@@ -75,10 +78,13 @@ Each cluster node has its own local listener, keyed by node ID—even when multi
 nodes share one PSC IP. Changes to a node's IP or advertised client port update the
 target for new connections without moving its local listener. Existing connections
 are not replayed; applications must reconnect/retry after backend disconnections.
-Removed nodes' listeners stay reserved but no longer connect to the removed target.
+Removed nodes' listeners stay reserved and close new connections immediately. Nodes
+flagged `fail`/`fail?` stay mapped, since `CLUSTER SLOTS` can still list them. Local
+ports already in use by another process are skipped when a node listener is created.
 
 `CLUSTER SLOTS`, `CLUSTER NODES`, `CLUSTER SHARDS`, and `MOVED`/`ASK` responses are
-rewritten to local addresses. Unknown endpoints request rediscovery; the response
+rewritten to local addresses. Only complete, well-formed topology shapes are matched,
+so ordinary replies such as `SLOWLOG GET` or Lua tables pass through unchanged. Unknown endpoints request rediscovery; the response
 waits up to `-refresh-wait` (`REFRESH_WAIT`, default `1s`) for recovery and is then
 rewritten against the new map. If it still cannot be safely rewritten, the proxy
 returns `TRYAGAIN` instead of exposing an unauthenticated direct route. Set the wait
@@ -91,10 +97,13 @@ plaintext ports (upstream TLS ports are not exposed). Unmapped offline SHARDS no
 retain their metadata with empty addresses and zero ports. Both RESP2 and RESP3
 are supported, including RESP3 SHARDS maps, attributes, and push messages. Clients
 can negotiate RESP3 with `HELLO 3`; embedded `HELLO AUTH` credentials are intercepted
-like standalone `AUTH`, preserving the proxy's upstream authentication. Both modes
-inspect recovery errors; only cluster connections rewrite topology. Responses are
-buffered as complete values; streamed RESP3 strings/aggregates are normalized to
-fixed-length encodings, not forwarded incrementally. The proxy never replays
+like standalone `AUTH`, preserving the proxy's upstream authentication. RESP3
+`CLUSTER NODES` (a `txt` verbatim string) is rewritten like the RESP2 bulk string.
+Cluster mode applies only to Valkey instances with cluster mode enabled; Redis and
+cluster-disabled Valkey instances forward responses verbatim, without parsing. On
+cluster connections, responses are buffered as complete values; streamed RESP3
+strings/aggregates are normalized to fixed-length encodings, not forwarded
+incrementally. Pipelined responses are written in batches. The proxy never replays
 application commands or writes during recovery.
 
 Readiness becomes false after a discovery/refresh failure and recovers after a
@@ -124,7 +133,7 @@ should discover them through the proxy rather than assume a replica port.
 | `INSTANCE_NAME` | Instance name (short or full format) | `-instance` |
 | `INSTANCE_TYPE` | Instance type (`valkey` or `redis`) | `-type` |
 | `LOCAL_ADDR` | Local address to bind to | `-local-addr` |
-| `REFRESH_WAIT` | Maximum topology recovery wait (Go duration, e.g. `500ms`) | `-refresh-wait` |
+| `REFRESH_WAIT` | Maximum topology recovery wait (Go duration, e.g. `500ms`; invalid values fail startup) | `-refresh-wait` |
 | `ENABLE_IAM_AUTH` | Enable IAM authentication (Valkey only) | `-enable-iam-auth` |
 | `TLS_SKIP_VERIFY` | Skip TLS certificate verification | `-tls-skip-verify` |
 | `VERBOSE` | Enable verbose logging | `-verbose` |

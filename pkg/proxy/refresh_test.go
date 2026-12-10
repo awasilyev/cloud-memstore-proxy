@@ -16,6 +16,7 @@ import (
 func fastCoordinator() *refreshCoordinator {
 	r := newRefreshCoordinator()
 	r.minInterval = 0
+	r.cooldown = 0
 	r.baseDelay = 2 * time.Millisecond
 	r.maxDelay = 8 * time.Millisecond
 	r.jitter = func() float64 { return 0.5 }
@@ -230,20 +231,21 @@ func TestTopologyWaitIsBoundedButRecoveryContinues(t *testing.T) {
 }
 
 func TestOnlyRecoveryErrorsTriggerDiscovery(t *testing.T) {
-	for _, message := range []string{"NOAUTH Authentication required", "WRONGPASS invalid password", "READONLY replica", "MASTERDOWN unavailable", "CLUSTERDOWN unavailable"} {
+	for _, message := range []string{"NOAUTH Authentication required", "WRONGPASS invalid password", "MASTERDOWN unavailable", "CLUSTERDOWN unavailable"} {
 		if !needsDiscovery(&RESPValue{Type: Error, Str: message}) {
 			t.Fatalf("missed %s", message)
 		}
 	}
-	for _, message := range []string{"WRONGTYPE invalid type", "ERR syntax error", "TRYAGAIN transient"} {
+	for _, message := range []string{"WRONGTYPE invalid type", "ERR syntax error", "TRYAGAIN transient", "READONLY replica"} {
 		if needsDiscovery(&RESPValue{Type: Error, Str: message}) {
 			t.Fatalf("logical error triggered discovery: %s", message)
 		}
 	}
 }
 
-func TestStandaloneRedisErrorsRequestDiscoveryWithoutReplaying(t *testing.T) {
+func TestClusterErrorsRequestDiscoveryWithoutReplaying(t *testing.T) {
 	for _, message := range []string{"READONLY replica", "NOAUTH Authentication required", "WRONGTYPE invalid type"} {
+		routine := !strings.HasPrefix(message, "NOAUTH")
 		t.Run(message, func(t *testing.T) {
 			m := NewManager(&config.Config{})
 			p := &Proxy{manager: m}
@@ -254,7 +256,7 @@ func TestStandaloneRedisErrorsRequestDiscoveryWithoutReplaying(t *testing.T) {
 			defer client.Close()
 			defer downstream.Close()
 			done := make(chan error, 1)
-			go func() { done <- p.proxyServerResponses(server, downstream, false) }()
+			go func() { done <- p.proxyServerResponses(server, downstream) }()
 			go func() { upstream.Write((&RESPValue{Type: Error, Str: message}).Serialize()) }()
 			client.SetReadDeadline(time.Now().Add(time.Second))
 			v, err := NewRESPReader(client).ReadValue()
@@ -263,11 +265,11 @@ func TestStandaloneRedisErrorsRequestDiscoveryWithoutReplaying(t *testing.T) {
 			}
 			select {
 			case <-m.refresh.requests:
-				if strings.HasPrefix(message, "WRONGTYPE") {
-					t.Fatal("logical error requested rediscovery")
+				if routine {
+					t.Fatal("routine error requested rediscovery")
 				}
 			default:
-				if !strings.HasPrefix(message, "WRONGTYPE") {
+				if !routine {
 					t.Fatal("backend error did not request rediscovery")
 				}
 			}

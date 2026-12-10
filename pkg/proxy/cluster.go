@@ -154,31 +154,3 @@ func parseClusterNodes(output string) ([]ClusterNode, error) {
 
 	return nodes, nil
 }
-
-// FilterUniqueNodes removes duplicate nodes (by address) and the current node (with "myself" flag)
-func FilterUniqueNodes(nodes []ClusterNode, currentAddress string) []ClusterNode {
-	seen := make(map[string]bool)
-	unique := make([]ClusterNode, 0, len(nodes))
-
-	for _, node := range nodes {
-		// Skip the current node (already has a proxy)
-		if node.Address == currentAddress {
-			continue
-		}
-
-		// Skip nodes with "myself" flag
-		if strings.Contains(node.Flags, "myself") {
-			continue
-		}
-
-		// Skip duplicates
-		if seen[node.Address] {
-			continue
-		}
-
-		seen[node.Address] = true
-		unique = append(unique, node)
-	}
-
-	return unique
-}

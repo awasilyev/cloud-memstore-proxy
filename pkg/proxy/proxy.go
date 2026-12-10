@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -180,31 +181,55 @@ func (m *Manager) SetAuthorizationMode(mode string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.authorizationMode = mode
-	// Inspect responses even if the first topology discovery fails during a restart.
-	m.isClusterMode = mode == "IAM_AUTH"
 	logger.Info(fmt.Sprintf("Authorization mode: %s", mode))
+}
+
+// SetClusterMode enables topology rewriting for cluster instances. It is set from the
+// instance API before the first topology discovery, so responses are inspected even if
+// that discovery fails. Cluster-disabled instances keep plain forwarding.
+func (m *Manager) SetClusterMode(enabled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.isClusterMode = enabled
+	for _, p := range m.proxies {
+		p.isClusterMode = enabled
+	}
+}
+
+// ensureTokenSource creates the shared IAM token provider outside the manager lock:
+// credential lookup can be slow and must not block new connections.
+// Password auth takes precedence over IAM auth.
+func (m *Manager) ensureTokenSource(ctx context.Context) error {
+	m.mu.Lock()
+	needed := m.authorizationMode == "IAM_AUTH" && m.authPassword == "" && m.tokenSource == nil
+	m.mu.Unlock()
+	if !needed {
+		return nil
+	}
+	tokenSource, err := auth.NewIAMTokenProvider(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to create IAM token provider: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tokenSource == nil {
+		m.tokenSource = tokenSource
+		logger.Info("IAM authentication initialized")
+	}
+	return nil
 }
 
 // AddProxy adds and starts a new proxy
 func (m *Manager) AddProxy(ctx context.Context, endpoint discovery.Endpoint, localPort int) error {
+	if err := m.ensureTokenSource(ctx); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.addProxyLocked(ctx, endpoint, localPort)
+	return m.addProxyLocked(endpoint, localPort)
 }
 
-func (m *Manager) addProxyLocked(ctx context.Context, endpoint discovery.Endpoint, localPort int) error {
-
-	// Initialize token source if IAM auth is discovered AND no password is set (shared across all proxies)
-	// Password auth takes precedence over IAM auth
-	if m.authorizationMode == "IAM_AUTH" && m.authPassword == "" && m.tokenSource == nil {
-		tokenSource, err := auth.NewIAMTokenProvider(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to create IAM token provider: %w", err)
-		}
-		m.tokenSource = tokenSource
-		logger.Info("IAM authentication initialized")
-	}
-
+func (m *Manager) addProxyLocked(endpoint discovery.Endpoint, localPort int) error {
 	localAddr := net.JoinHostPort(m.config.LocalAddr, fmt.Sprint(localPort))
 	remoteAddr := net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port))
 
@@ -415,6 +440,12 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	defer clientConn.Close()
 
 	settings := p.connectionSettings()
+	if settings.remoteAddr == "" {
+		// Retired node listener: its node left the cluster. Refusing is expected and
+		// must not trigger discovery; clients refresh topology through other nodes.
+		logger.Debug(fmt.Sprintf("Rejecting connection from %s: listener %s has no backend", clientConn.RemoteAddr(), p.localAddr))
+		return
+	}
 	logger.Debug(fmt.Sprintf("New connection from %s to %s", clientConn.RemoteAddr(), settings.remoteAddr))
 
 	// Connect to remote Valkey instance
@@ -492,7 +523,7 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 		// Cluster mode: intercept server responses and rewrite MOVED/ASK redirects
 		p.handleClusterConnection(clientConn, remoteConn)
 	} else {
-		// Non-cluster mode: inspect recovery errors without rewriting topology.
+		// Non-cluster mode: forward responses unparsed; dial/auth failures drive recovery.
 		p.handleSimpleConnection(clientConn, remoteConn)
 	}
 
@@ -579,8 +610,8 @@ func (p *Proxy) proxyClientCommands(clientConn, serverConn net.Conn) error {
 	}
 }
 
-// handleSimpleConnection intercepts AUTH and inspects recovery errors for non-cluster
-// instances, without rewriting response topology.
+// handleSimpleConnection intercepts AUTH and copies responses verbatim for non-cluster
+// instances: there is no topology to rewrite, so responses are not parsed.
 func (p *Proxy) handleSimpleConnection(clientConn, remoteConn net.Conn) {
 	errChan := make(chan error, 2)
 
@@ -596,7 +627,7 @@ func (p *Proxy) handleSimpleConnection(clientConn, remoteConn net.Conn) {
 
 	// Server -> Proxy -> Client
 	go func() {
-		err := p.proxyServerResponses(remoteConn, clientConn, false)
+		err := p.copyAndTrace(remoteConn, clientConn, "SERVER->PROXY", "PROXY->CLIENT")
 		errChan <- err
 	}()
 
@@ -621,7 +652,7 @@ func (p *Proxy) handleClusterConnection(clientConn, remoteConn net.Conn) {
 
 	// Server -> Proxy -> Client: parse RESP and rewrite redirects, also trace
 	go func() {
-		err := p.proxyServerResponses(remoteConn, clientConn, true)
+		err := p.proxyServerResponses(remoteConn, clientConn)
 		// Only log non-connection-closure errors (parse errors, etc.)
 		if err != nil && !isConnectionClosedError(err) {
 			logger.Debug(fmt.Sprintf("Server->Client proxy error: %v", err))
@@ -633,51 +664,79 @@ func (p *Proxy) handleClusterConnection(clientConn, remoteConn net.Conn) {
 	<-errChan
 }
 
-// proxyServerResponses inspects recovery errors in all modes and optionally rewrites topology.
-func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn, inspectTopology bool) error {
+// proxyServerResponses rewrites cluster topology and inspects recovery errors.
+// Writes are batched while more pipelined responses are already buffered.
+func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn) error {
 	respReader := NewRESPReader(serverConn)
+	writer := bufio.NewWriterSize(clientConn, 32*1024)
 
 	for {
-		// Read a RESP value from the server
 		value, err := respReader.ReadValue()
 		if err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				p.requestRefresh()
-			}
-			// Treat connection closure errors (EOF, closed connection, etc.) as expected
-			if isConnectionClosedError(err) {
+			// Upstream disconnects are not topology signals by themselves: a reconnect
+			// that fails to dial or authenticate requests discovery.
+			if isConnectionClosedError(err) || errors.Is(err, net.ErrClosed) {
 				return io.EOF
 			}
-			// If not a connection closure error, it might be a parse error
 			return fmt.Errorf("failed to read RESP value: %w", err)
 		}
 
-		// Trace the raw RESP value received from server (before rewriting)
 		if p.tracing {
-			rawData := value.Serialize()
-			logger.Trace("SERVER->PROXY", rawData)
+			logger.Trace("SERVER->PROXY", value.Serialize())
 		}
-
-		// Log RESP value type for debugging
-		logger.Debug(fmt.Sprintf("Processing RESP value: Type=%c, ArrayLen=%d, Null=%v", byte(value.Type), len(value.Array), value.Null))
 
 		if needsDiscovery(value) {
 			p.requestRefresh()
 		}
-		if inspectTopology {
+		if isTopologyResponse(value) {
+			// Flush earlier responses first: the rewrite may wait for discovery.
+			if err := writer.Flush(); err != nil {
+				return fmt.Errorf("failed to write to client: %w", err)
+			}
 			p.rewriteWithRefresh(value)
 		}
 
-		// Serialize and send to client
 		data := value.Serialize()
-
-		// Trace the response being sent to client (after any rewriting)
 		if p.tracing {
 			logger.Trace("PROXY->CLIENT", data)
 		}
-
-		if _, err := clientConn.Write(data); err != nil {
+		if _, err := writer.Write(data); err != nil {
 			return fmt.Errorf("failed to write to client: %w", err)
+		}
+		if respReader.Buffered() == 0 {
+			if err := writer.Flush(); err != nil {
+				return fmt.Errorf("failed to write to client: %w", err)
+			}
+		}
+	}
+}
+
+// copyAndTrace copies data verbatim from src to dst, tracing it when enabled.
+func (p *Proxy) copyAndTrace(src, dst net.Conn, inputLabel, outputLabel string) error {
+	buf := make([]byte, 32*1024)
+	for {
+		nr, err := src.Read(buf)
+		if nr > 0 {
+			data := buf[:nr]
+			if p.tracing {
+				logger.Trace(inputLabel, data)
+			}
+			nw, ew := dst.Write(data)
+			if p.tracing && nw > 0 {
+				logger.Trace(outputLabel, data[:nw])
+			}
+			if ew != nil {
+				return ew
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		}
+		if err != nil {
+			if isConnectionClosedError(err) {
+				return io.EOF
+			}
+			return err
 		}
 	}
 }

@@ -115,6 +115,9 @@ func main() {
 
 	// Set authorization mode from discovery
 	proxyManager.SetAuthorizationMode(instanceInfo.AuthorizationMode)
+	// Only Valkey cluster-mode instances need topology discovery and response rewriting.
+	isCluster := cfg.InstanceType != config.InstanceTypeRedis && instanceInfo.ClusterMode && instanceInfo.AuthorizationMode == "IAM_AUTH"
+	proxyManager.SetClusterMode(isCluster)
 
 	// Configure TLS if required
 	if instanceInfo.RequiresTLS {
@@ -145,8 +148,8 @@ func main() {
 	// Discover and proxy cluster nodes if this is a cluster with IAM auth
 	totalProxies := len(instanceInfo.Endpoints)
 	topologyReady := true
-	if instanceInfo.AuthorizationMode == "IAM_AUTH" && len(instanceInfo.Endpoints) > 0 {
-		logger.Info("Checking for cluster mode...")
+	if isCluster {
+		logger.Info("Discovering cluster topology...")
 		nextPort := cfg.StartPort + len(instanceInfo.Endpoints)
 		clusterNodeCount, err := proxyManager.DiscoverAndAddClusterNodes(ctx, instanceInfo.Endpoints[0], nextPort)
 		if err != nil {
@@ -193,9 +196,10 @@ func main() {
 		if err == nil {
 			proxyManager.SetAuthorizationMode(info.AuthorizationMode)
 			proxyManager.SetAuthPassword(info.AuthPassword)
+			proxyManager.SetClusterMode(isCluster)
 			err = proxyManager.RefreshEndpoints(refreshCtx, info.Endpoints)
 		}
-		if err == nil && info.AuthorizationMode == "IAM_AUTH" {
+		if err == nil && isCluster {
 			_, err = proxyManager.DiscoverAndAddClusterNodes(refreshCtx, info.Endpoints[0], cfg.StartPort+len(info.Endpoints))
 		}
 		if err != nil {
@@ -231,12 +235,15 @@ func getEnvOrDefault(key, defaultValue string) string {
 }
 
 func getEnvOrDefaultDuration(key string, defaultValue time.Duration) time.Duration {
-	if value := os.Getenv(key); value != "" {
-		if duration, err := time.ParseDuration(value); err == nil {
-			return duration
-		}
+	value := os.Getenv(key)
+	if value == "" {
+		return defaultValue
 	}
-	return defaultValue
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		logger.Fatal(fmt.Sprintf("invalid %s %q: %v", key, value, err))
+	}
+	return duration
 }
 
 func getEnvOrDefaultBool(key string, defaultValue bool) bool {

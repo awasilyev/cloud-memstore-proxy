@@ -80,7 +80,13 @@ func TestRESP3ServerForwarding(t *testing.T) {
 			defer downstream.Close()
 			p := &Proxy{nodeMap: map[string]string{"10.0.0.1:6379": "127.0.0.1:6380"}}
 			done := make(chan error, 1)
-			go func() { done <- p.proxyServerResponses(server, downstream, cluster) }()
+			go func() {
+				if cluster {
+					done <- p.proxyServerResponses(server, downstream)
+				} else {
+					done <- p.copyAndTrace(server, downstream, "", "")
+				}
+			}()
 			wire := "%1\r\n+proto\r\n:3\r\n>2\r\n+invalidate\r\n*1\r\n+k\r\n|1\r\n+ttl\r\n:5\r\n_\r\n-MOVED 1 10.0.0.1:6379\r\n"
 			want := wire
 			if cluster {
@@ -106,7 +112,7 @@ func TestRESP3ServerForwarding(t *testing.T) {
 
 func TestRESP3RecoveryErrors(t *testing.T) {
 	for _, kind := range []RESPType{BlobError, Error} {
-		v := &RESPValue{Type: Map, Array: []RESPValue{{Type: BulkString, Str: "error"}, {Type: kind, Str: "READONLY replica"}}}
+		v := &RESPValue{Type: Map, Array: []RESPValue{{Type: BulkString, Str: "error"}, {Type: kind, Str: "CLUSTERDOWN unavailable"}}}
 		if !needsDiscovery(v) {
 			t.Fatal("missed recovery error")
 		}
