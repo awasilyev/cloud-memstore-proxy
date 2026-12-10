@@ -46,9 +46,7 @@ func TestRefreshIdleAndRetryWithoutTraffic(t *testing.T) {
 		})
 	}()
 	t.Cleanup(func() { cancel(); awaitRefresh(t, workerDone) })
-	select {
-	case <-time.After(10 * time.Millisecond):
-	}
+	<-time.After(10 * time.Millisecond)
 	if calls.Load() != 0 {
 		t.Fatal("healthy idle worker polled discovery")
 	}
@@ -56,9 +54,7 @@ func TestRefreshIdleAndRetryWithoutTraffic(t *testing.T) {
 	if calls.Load() != 3 {
 		t.Fatalf("failed discovery did not retry autonomously: %d", calls.Load())
 	}
-	select {
-	case <-time.After(20 * time.Millisecond):
-	}
+	<-time.After(20 * time.Millisecond)
 	if calls.Load() != 3 {
 		t.Fatal("discovery continued polling after success")
 	}

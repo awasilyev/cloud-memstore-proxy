@@ -499,51 +499,6 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 	logger.Debug(fmt.Sprintf("Connection closed: %s", clientConn.RemoteAddr()))
 }
 
-// copyAndTrace copies data from src to dst while tracing if tracing is enabled
-// inputLabel: label for data coming INTO the proxy from the source
-// outputLabel: label for data going OUT of the proxy to the destination
-func (p *Proxy) copyAndTrace(src, dst net.Conn, inputLabel, outputLabel string) error {
-	buf := make([]byte, 32*1024) // 32KB buffer
-	for {
-		nr, err := src.Read(buf)
-		if nr > 0 {
-			data := buf[:nr]
-
-			// Trace incoming data if tracing is enabled
-			if p.tracing {
-				logger.Trace(inputLabel, data)
-			}
-
-			nw, ew := dst.Write(data)
-
-			// Trace outgoing data if tracing is enabled
-			if p.tracing && nw > 0 {
-				logger.Trace(outputLabel, data[:nw])
-			}
-
-			if nw < 0 || nr < nw {
-				nw = 0
-				if ew == nil {
-					ew = fmt.Errorf("invalid write result")
-				}
-			}
-			if ew != nil {
-				return ew
-			}
-			if nr != nw {
-				return fmt.Errorf("short write: %d != %d", nr, nw)
-			}
-		}
-		if err != nil {
-			// Treat connection closure errors as EOF for consistency
-			if isConnectionClosedError(err) {
-				return io.EOF
-			}
-			return err
-		}
-	}
-}
-
 // proxyClientCommands handles client-to-server forwarding with AUTH command interception
 // Intercepts AUTH commands from clients and responds with +OK without forwarding to server
 func (p *Proxy) proxyClientCommands(clientConn, serverConn net.Conn) error {
