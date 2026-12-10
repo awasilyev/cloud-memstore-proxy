@@ -18,6 +18,7 @@ A lightweight, high-performance proxy service for **Google Cloud Memorystore** i
 - 🐳 **Docker Ready**: Available as a lightweight Docker image (built from scratch)
 - ⚙️ **Flexible Configuration**: Configure via command-line flags or environment variables
 - 🔄 **Multi-endpoint Support**: Handles primary and read replica endpoints
+- 📡 **RESP2 and RESP3**: Protocol negotiation, push messages, and cluster topology rewriting
 
 ## Quick Start
 
@@ -87,8 +88,13 @@ recovery. Rewriting is atomic, so partially rewritten responses never escape.
 Optional remote SLOTS hostname metadata is removed. SHARDS preserves slot ranges,
 node IDs, roles and health, but rewrites endpoint/IP/hostname and advertises local
 plaintext ports (upstream TLS ports are not exposed). Unmapped offline SHARDS nodes
-retain their metadata with empty addresses and zero ports. Clients must use RESP2;
-RESP3 protocol negotiation/parsing is not supported. The proxy never replays
+retain their metadata with empty addresses and zero ports. Both RESP2 and RESP3
+are supported, including RESP3 SHARDS maps, attributes, and push messages. Clients
+can negotiate RESP3 with `HELLO 3`; embedded `HELLO AUTH` credentials are intercepted
+like standalone `AUTH`, preserving the proxy's upstream authentication. Both modes
+inspect recovery errors; only cluster connections rewrite topology. Responses are
+buffered as complete values; streamed RESP3 strings/aggregates are normalized to
+fixed-length encodings, not forwarded incrementally. The proxy never replays
 application commands or writes during recovery.
 
 Readiness becomes false after a discovery/refresh failure and recovers after a

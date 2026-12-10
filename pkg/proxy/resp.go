@@ -13,20 +13,33 @@ import (
 type RESPType byte
 
 const (
-	SimpleString RESPType = '+'
-	Error        RESPType = '-'
-	Integer      RESPType = ':'
-	BulkString   RESPType = '$'
-	Array        RESPType = '*'
+	SimpleString   RESPType = '+'
+	Error          RESPType = '-'
+	Integer        RESPType = ':'
+	BulkString     RESPType = '$'
+	Array          RESPType = '*'
+	Null           RESPType = '_'
+	Boolean        RESPType = '#'
+	Double         RESPType = ','
+	BigNumber      RESPType = '('
+	BlobError      RESPType = '!'
+	VerbatimString RESPType = '='
+	Map            RESPType = '%'
+	Set            RESPType = '~'
+	Push           RESPType = '>'
+	Attribute      RESPType = '|'
 )
 
-// RESPValue represents a parsed RESP value
+// RESPValue represents a parsed RESP2/RESP3 value. Array holds aggregate members;
+// maps and attributes use alternating keys and values. RESP3 scalar text is kept
+// in Str to preserve double precision, big numbers and verbatim format tags.
 type RESPValue struct {
-	Type  RESPType
-	Str   string
-	Int   int64
-	Array []RESPValue
-	Null  bool
+	Type       RESPType
+	Str        string
+	Int        int64
+	Array      []RESPValue
+	Null       bool
+	Attributes []RESPValue
 }
 
 // RESPReader wraps a bufio.Reader for parsing RESP protocol
@@ -57,8 +70,49 @@ func (r *RESPReader) ReadValue() (*RESPValue, error) {
 		return r.readInteger()
 	case BulkString:
 		return r.readBulkString()
-	case Array:
-		return r.readArray()
+	case BlobError, VerbatimString:
+		return r.readBlob(RESPType(typeByte))
+	case Attribute:
+		attributes, err := r.readAggregate(Attribute)
+		if err != nil {
+			return nil, err
+		}
+		value, err := r.ReadValue()
+		if err != nil {
+			return nil, err
+		}
+		value.Attributes = append([]RESPValue{*attributes}, value.Attributes...)
+		return value, nil
+	case Array, Map, Set, Push:
+		return r.readAggregate(RESPType(typeByte))
+	case Null, Boolean, Double, BigNumber:
+		line, err := r.readLine()
+		if err != nil {
+			return nil, err
+		}
+		switch RESPType(typeByte) {
+		case Null:
+			if line != "" {
+				return nil, fmt.Errorf("invalid RESP3 null")
+			}
+		case Boolean:
+			if line != "t" && line != "f" {
+				return nil, fmt.Errorf("invalid RESP3 boolean")
+			}
+		case Double:
+			if _, err := strconv.ParseFloat(line, 64); err != nil {
+				return nil, fmt.Errorf("invalid RESP3 double: %s", line)
+			}
+		case BigNumber:
+			digits := line
+			if strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
+				digits = digits[1:]
+			}
+			if digits == "" || strings.IndexFunc(digits, func(c rune) bool { return c < '0' || c > '9' }) >= 0 {
+				return nil, fmt.Errorf("invalid RESP3 big number")
+			}
+		}
+		return &RESPValue{Type: RESPType(typeByte), Str: line}, nil
 	default:
 		return nil, fmt.Errorf("unknown RESP type: %c", typeByte)
 	}
@@ -97,19 +151,29 @@ func (r *RESPReader) readInteger() (*RESPValue, error) {
 
 // readBulkString reads a bulk string ($6\r\nfoobar\r\n)
 func (r *RESPReader) readBulkString() (*RESPValue, error) {
+	return r.readBlob(BulkString)
+}
+
+func (r *RESPReader) readBlob(kind RESPType) (*RESPValue, error) {
 	line, err := r.readLine()
 	if err != nil {
 		return nil, err
 	}
 
+	if line == "?" && kind == BulkString {
+		return r.readStreamedString()
+	}
 	size, err := strconv.Atoi(line)
 	if err != nil {
 		return nil, fmt.Errorf("invalid bulk string size: %s", line)
 	}
 
 	// Handle null bulk string ($-1\r\n)
-	if size < 0 {
+	if size == -1 && kind == BulkString {
 		return &RESPValue{Type: BulkString, Null: true}, nil
+	}
+	if size < 0 || size > int(^uint(0)>>1)-2 {
+		return nil, fmt.Errorf("invalid blob size: %s", line)
 	}
 
 	// Read the string data plus \r\n
@@ -123,36 +187,103 @@ func (r *RESPReader) readBulkString() (*RESPValue, error) {
 		return nil, fmt.Errorf("invalid bulk string terminator")
 	}
 
-	return &RESPValue{Type: BulkString, Str: string(buf[:size])}, nil
+	if kind == VerbatimString && (size < 4 || buf[3] != ':') {
+		return nil, fmt.Errorf("invalid verbatim string format")
+	}
+	return &RESPValue{Type: kind, Str: string(buf[:size])}, nil
 }
 
-// readArray reads an array (*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n)
-func (r *RESPReader) readArray() (*RESPValue, error) {
+// Streamed strings and aggregates are normalized to their fixed-length forms.
+func (r *RESPReader) readStreamedString() (*RESPValue, error) {
+	var data bytes.Buffer
+	for {
+		marker, err := r.reader.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		if marker != ';' {
+			return nil, fmt.Errorf("invalid streamed string chunk")
+		}
+		line, err := r.readLine()
+		if err != nil {
+			return nil, err
+		}
+		size, err := strconv.Atoi(line)
+		if err != nil || size < 0 || size > int(^uint(0)>>1)-2 {
+			return nil, fmt.Errorf("invalid chunk size")
+		}
+		if size == 0 {
+			return &RESPValue{Type: BulkString, Str: data.String()}, nil
+		}
+		buf := make([]byte, size+2)
+		if _, err := io.ReadFull(r.reader, buf); err != nil {
+			return nil, err
+		}
+		if buf[size] != '\r' || buf[size+1] != '\n' {
+			return nil, fmt.Errorf("invalid chunk terminator")
+		}
+		data.Write(buf[:size])
+	}
+}
+
+func (r *RESPReader) readAggregate(kind RESPType) (*RESPValue, error) {
 	line, err := r.readLine()
 	if err != nil {
 		return nil, err
 	}
 
-	count, err := strconv.Atoi(line)
+	streamed := line == "?"
+	count := 0
+	if !streamed {
+		count, err = strconv.Atoi(line)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("invalid array count: %s", line)
 	}
 
 	// Handle null array (*-1\r\n)
-	if count < 0 {
+	if count == -1 && kind == Array {
 		return &RESPValue{Type: Array, Null: true}, nil
 	}
+	if count < 0 {
+		return nil, fmt.Errorf("invalid aggregate count")
+	}
+	if kind == Map || kind == Attribute {
+		if count > int(^uint(0)>>1)/2 {
+			return nil, fmt.Errorf("aggregate count overflow")
+		}
+		count *= 2
+	}
 
-	arr := make([]RESPValue, count)
-	for i := 0; i < count; i++ {
+	arr := make([]RESPValue, 0)
+	for i := 0; streamed || i < count; i++ {
+		if streamed {
+			marker, err := r.reader.Peek(1)
+			if err != nil {
+				return nil, err
+			}
+			if marker[0] == '.' {
+				line, err := r.readLine()
+				if err != nil {
+					return nil, err
+				}
+				if line != "." {
+					return nil, fmt.Errorf("invalid aggregate terminator")
+				}
+				if (kind == Map || kind == Attribute) && len(arr)%2 != 0 {
+					return nil, fmt.Errorf("unpaired map key")
+				}
+				break
+			}
+		}
 		val, err := r.ReadValue()
 		if err != nil {
 			return nil, err
 		}
-		arr[i] = *val
+		arr = append(arr, *val)
 	}
 
-	return &RESPValue{Type: Array, Array: arr}, nil
+	return &RESPValue{Type: kind, Array: arr}, nil
 }
 
 // readLine reads a line until \r\n
@@ -171,6 +302,9 @@ func (r *RESPReader) readLine() (string, error) {
 // Serialize converts a RESPValue back to wire format
 func (v *RESPValue) Serialize() []byte {
 	var buf bytes.Buffer
+	for i := range v.Attributes {
+		buf.Write(v.Attributes[i].Serialize())
+	}
 
 	switch v.Type {
 	case SimpleString:
@@ -188,6 +322,18 @@ func (v *RESPValue) Serialize() []byte {
 		buf.WriteString(strconv.FormatInt(v.Int, 10))
 		buf.WriteString("\r\n")
 
+	case Null, Boolean, Double, BigNumber:
+		buf.WriteByte(byte(v.Type))
+		buf.WriteString(v.Str)
+		buf.WriteString("\r\n")
+
+	case BlobError, VerbatimString:
+		buf.WriteByte(byte(v.Type))
+		buf.WriteString(strconv.Itoa(len(v.Str)))
+		buf.WriteString("\r\n")
+		buf.WriteString(v.Str)
+		buf.WriteString("\r\n")
+
 	case BulkString:
 		buf.WriteByte('$')
 		if v.Null {
@@ -199,12 +345,16 @@ func (v *RESPValue) Serialize() []byte {
 			buf.WriteString("\r\n")
 		}
 
-	case Array:
-		buf.WriteByte('*')
+	case Array, Map, Set, Push, Attribute:
+		buf.WriteByte(byte(v.Type))
 		if v.Null {
 			buf.WriteString("-1\r\n")
 		} else {
-			buf.WriteString(strconv.Itoa(len(v.Array)))
+			count := len(v.Array)
+			if v.Type == Map || v.Type == Attribute {
+				count /= 2
+			}
+			buf.WriteString(strconv.Itoa(count))
 			buf.WriteString("\r\n")
 			for _, elem := range v.Array {
 				buf.Write(elem.Serialize())
@@ -219,7 +369,7 @@ func (v *RESPValue) Serialize() []byte {
 // MOVED indicates the key is permanently on a different node
 // ASK indicates the key is being migrated and should be queried on a different node
 func (v *RESPValue) IsRedirectError() bool {
-	if v.Type != Error {
+	if v.Type != Error && v.Type != BlobError {
 		return false
 	}
 	return strings.HasPrefix(v.Str, "MOVED ") || strings.HasPrefix(v.Str, "ASK ")

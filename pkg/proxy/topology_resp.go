@@ -24,6 +24,13 @@ func rewriteTopology(v *RESPValue, nodeMap map[string]string) error {
 }
 
 func cloneRESP(v RESPValue) RESPValue {
+	if v.Attributes != nil {
+		next := make([]RESPValue, len(v.Attributes))
+		for i := range v.Attributes {
+			next[i] = cloneRESP(v.Attributes[i])
+		}
+		v.Attributes = next
+	}
 	if v.Array != nil {
 		next := make([]RESPValue, len(v.Array))
 		for i := range v.Array {
@@ -38,7 +45,7 @@ func isTopologyResponse(v *RESPValue) bool {
 	if v.IsRedirectError() || (v.Type == BulkString && looksLikeClusterNodes(v.Str)) {
 		return true
 	}
-	if v.Type != Array || len(v.Array) == 0 || v.Array[0].Type != Array {
+	if v.Type != Array || len(v.Array) == 0 || (v.Array[0].Type != Array && v.Array[0].Type != Map) {
 		return false
 	}
 	first := v.Array[0].Array
@@ -46,7 +53,7 @@ func isTopologyResponse(v *RESPValue) bool {
 }
 
 func needsDiscovery(v *RESPValue) bool {
-	if v.Type == Array {
+	if v.Type == Array || v.Type == Map || v.Type == Set || v.Type == Push {
 		for i := range v.Array {
 			if needsDiscovery(&v.Array[i]) {
 				return true
@@ -54,7 +61,7 @@ func needsDiscovery(v *RESPValue) bool {
 		}
 		return false
 	}
-	if v.Type != Error {
+	if v.Type != Error && v.Type != BlobError {
 		return false
 	}
 	code, _, _ := strings.Cut(v.Str, " ")
@@ -96,7 +103,7 @@ func (p *Proxy) rewriteWithRefresh(v *RESPValue) {
 	}
 }
 
-// The proxy speaks RESP2. Detect topology response shapes without modifying ordinary arrays.
+// Detect RESP2/RESP3 topology response shapes without modifying ordinary aggregates.
 func rewriteTopologyInPlace(v *RESPValue, nodeMap map[string]string) error {
 	if v.IsRedirectError() {
 		if !v.RewriteRedirectError(nodeMap) {
@@ -136,7 +143,7 @@ func rewriteTopologyInPlace(v *RESPValue, nodeMap map[string]string) error {
 		v.Str = strings.Join(rewritten, "\n") + "\n"
 		return nil
 	}
-	if v.Type != Array || len(v.Array) == 0 || v.Array[0].Type != Array {
+	if v.Type != Array || len(v.Array) == 0 || (v.Array[0].Type != Array && v.Array[0].Type != Map) {
 		return nil
 	}
 	first := v.Array[0].Array

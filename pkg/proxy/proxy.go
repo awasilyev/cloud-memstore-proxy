@@ -492,7 +492,7 @@ func (p *Proxy) handleConnection(clientConn net.Conn) {
 		// Cluster mode: intercept server responses and rewrite MOVED/ASK redirects
 		p.handleClusterConnection(clientConn, remoteConn)
 	} else {
-		// Non-cluster mode: simple bidirectional copy (current behavior)
+		// Non-cluster mode: inspect recovery errors without rewriting topology.
 		p.handleSimpleConnection(clientConn, remoteConn)
 	}
 
@@ -544,6 +544,28 @@ func (p *Proxy) proxyClientCommands(clientConn, serverConn net.Conn) error {
 				// Continue to next command without forwarding AUTH to server
 				continue
 			}
+			// RESP3 clients can combine protocol negotiation and authentication.
+			// Keep the proxy's upstream credentials, just as for standalone AUTH.
+			if cmdName == "HELLO" {
+				for i := 2; i < len(value.Array); {
+					option := &value.Array[i]
+					if option.Type != BulkString && option.Type != SimpleString {
+						break
+					}
+					switch strings.ToUpper(option.Str) {
+					case "AUTH":
+						if i+2 >= len(value.Array) {
+							i = len(value.Array)
+							continue
+						}
+						value.Array = append(value.Array[:i], value.Array[i+3:]...)
+					case "SETNAME":
+						i += 2
+					default:
+						i = len(value.Array)
+					}
+				}
+			}
 		}
 
 		// For all other commands, forward to server
@@ -557,8 +579,8 @@ func (p *Proxy) proxyClientCommands(clientConn, serverConn net.Conn) error {
 	}
 }
 
-// handleSimpleConnection handles bidirectional traffic without protocol inspection
-// This is used for non-cluster instances.
+// handleSimpleConnection intercepts AUTH and inspects recovery errors for non-cluster
+// instances, without rewriting response topology.
 func (p *Proxy) handleSimpleConnection(clientConn, remoteConn net.Conn) {
 	errChan := make(chan error, 2)
 
@@ -599,7 +621,7 @@ func (p *Proxy) handleClusterConnection(clientConn, remoteConn net.Conn) {
 
 	// Server -> Proxy -> Client: parse RESP and rewrite redirects, also trace
 	go func() {
-		err := p.proxyServerResponses(remoteConn, clientConn)
+		err := p.proxyServerResponses(remoteConn, clientConn, true)
 		// Only log non-connection-closure errors (parse errors, etc.)
 		if err != nil && !isConnectionClosedError(err) {
 			logger.Debug(fmt.Sprintf("Server->Client proxy error: %v", err))
@@ -611,8 +633,8 @@ func (p *Proxy) handleClusterConnection(clientConn, remoteConn net.Conn) {
 	<-errChan
 }
 
-// proxyServerResponses reads RESP responses from server and rewrites MOVED/ASK redirects
-func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn, inspectTopology ...bool) error {
+// proxyServerResponses inspects recovery errors in all modes and optionally rewrites topology.
+func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn, inspectTopology bool) error {
 	respReader := NewRESPReader(serverConn)
 
 	for {
@@ -642,7 +664,7 @@ func (p *Proxy) proxyServerResponses(serverConn, clientConn net.Conn, inspectTop
 		if needsDiscovery(value) {
 			p.requestRefresh()
 		}
-		if len(inspectTopology) == 0 || inspectTopology[0] {
+		if inspectTopology {
 			p.rewriteWithRefresh(value)
 		}
 

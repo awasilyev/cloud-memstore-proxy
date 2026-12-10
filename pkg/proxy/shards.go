@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-// CLUSTER SHARDS in RESP2 is an array of key/value arrays, with nested node records.
+// CLUSTER SHARDS uses key/value arrays in RESP2 and maps in RESP3.
 func fieldIndex(fields []RESPValue, name string) int {
 	for i := 0; i+1 < len(fields); i += 2 {
 		if fields[i].Type == BulkString && fields[i].Str == name {
@@ -21,7 +21,7 @@ func looksLikeShards(fields []RESPValue) bool {
 }
 
 func validateFields(v *RESPValue) error {
-	if v.Type != Array || len(v.Array)%2 != 0 {
+	if (v.Type != Array && v.Type != Map) || len(v.Array)%2 != 0 {
 		return fmt.Errorf("invalid SHARDS record")
 	}
 	seen := make(map[string]bool)
